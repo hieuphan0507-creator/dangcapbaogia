@@ -1036,9 +1036,23 @@
           <hr class="my-4 border-slate-200" />
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div class="border border-slate-200 rounded-xl p-3.5">
-              <h3 class="font-bold text-sm text-slate-800 mb-1">🤖 Gemini API Key (tùy chọn để AI đọc cả ảnh Zalo)</h3>
-              <p class="text-[11px] text-slate-500 mb-2">Key lưu riêng trên trình duyệt của bạn. Lấy miễn phí tại <b>aistudio.google.com</b>. Nếu để trống, web vẫn chạy bộ đọc thông minh nội bộ.</p>
-              <input id="s-gemini-key" type="password" class="input-field text-xs" placeholder="AIzaSy... (tùy chọn)" />
+              <div class="flex items-center justify-between gap-2 mb-1">
+                <h3 class="font-bold text-sm text-slate-800">🤖 Gemini AI &amp; API Key (đọc ảnh Zalo &amp; PDF)</h3>
+                <span id="s-gemini-server-badge" class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">Đang kiểm tra Vercel...</span>
+              </div>
+              <p class="text-[11px] text-slate-500 mb-2">Dùng key đã liên kết trên Vercel hoặc nhập key riêng (lưu trên trình duyệt, lấy miễn phí tại <b>aistudio.google.com</b>).</p>
+              <div class="space-y-2">
+                <input id="s-gemini-key" type="password" class="input-field text-xs" placeholder="AIzaSy... hoặc AQ.Ab8... (bỏ trống nếu dùng key Vercel)" />
+                <div class="flex items-center gap-2">
+                  <label for="s-gemini-model" class="text-[11px] font-semibold text-slate-600 whitespace-nowrap">Model AI:</label>
+                  <select id="s-gemini-model" class="input-field text-xs py-1">
+                    <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Mặc định • Free &amp; Paid)</option>
+                    <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Nhanh • Free &amp; Paid)</option>
+                    <option value="gemini-4-neon">Gemini 4 Neon (Phân tích sâu • Paid)</option>
+                    <option value="gemini-4-carbon">Gemini 4 Carbon (Thông minh nhất • Paid)</option>
+                  </select>
+                </div>
+              </div>
             </div>
 
             <div class="border border-slate-200 rounded-xl p-3.5">
@@ -1200,6 +1214,7 @@
       logoDataUrl: '',
       stampDataUrl: '',
       geminiKey: '',
+      geminiModel: 'gemini-4-hydrogen',
       password: ''
     };
 
@@ -1769,7 +1784,7 @@
       btn.innerHTML = '⏳ Đang phân tích...';
 
       try {
-        if (state.settings.geminiKey) {
+        if (hasGeminiAccess()) {
           const ok = await parseWithGeminiApi(text, onlyReplaced);
           if (ok) return;
         }
@@ -1782,6 +1797,79 @@
         btn.disabled = false;
         btn.innerHTML = oldText;
       }
+    }
+
+    let serverGeminiConfigured = false;
+
+    function getSelectedGeminiModel() {
+      const m = state.settings.geminiModel || 'gemini-4-hydrogen';
+      return m === 'gemini-2.0-flash' ? 'gemini-4-hydrogen' : m;
+    }
+
+    function hasGeminiAccess() {
+      return Boolean((state.settings.geminiKey && state.settings.geminiKey.trim()) || serverGeminiConfigured);
+    }
+
+    async function checkServerGeminiStatus() {
+      try {
+        const resp = await fetch('/api/gemini', { method: 'GET' });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        serverGeminiConfigured = Boolean(data && data.configured);
+      } catch (_) {
+        serverGeminiConfigured = false;
+      }
+      updateOwnerUI();
+    }
+
+    async function callGeminiGenerateContent(parts) {
+      const model = getSelectedGeminiModel();
+      const clientKey = (state.settings.geminiKey || '').trim();
+      const body = { contents: [{ parts }] };
+
+      // Prefer same-origin Vercel Function proxy (supports Vercel GEMINI_API_KEY and AQ.Ab8 auth keys cleanly)
+      let proxyResp = null;
+      try {
+        proxyResp = await fetch('/api/gemini', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: body.contents,
+            model,
+            apiKey: clientKey
+          })
+        });
+      } catch (err) {
+        if (!clientKey) throw err;
+      }
+
+      if (proxyResp && proxyResp.status !== 404 && proxyResp.status !== 405) {
+        const data = await proxyResp.json().catch(() => ({}));
+        if (!proxyResp.ok) {
+          const msg = data?.error?.message || data?.error || ('HTTP ' + proxyResp.status);
+          throw new Error(msg);
+        }
+        return data;
+      }
+
+      if (!clientKey) {
+        throw new Error('Chưa cấu hình Gemini API Key trên Vercel hoặc trình duyệt.');
+      }
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': clientKey
+        },
+        body: JSON.stringify(body)
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error?.message || ('API status ' + resp.status));
+      }
+      return data;
     }
 
     async function parseWithGeminiApi(text, onlyReplaced) {
@@ -1809,14 +1897,7 @@ ${text}`;
       }
 
       try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(state.settings.geminiKey)}`;
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contents: [{ parts }] })
-        });
-        if (!resp.ok) throw new Error('API status ' + resp.status);
-        const data = await resp.json();
+        const data = await callGeminiGenerateContent(parts);
         const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
         const match = raw.match(/\[[\s\S]*\]/);
         if (!match) throw new Error('Không đọc được JSON');
@@ -1842,11 +1923,11 @@ ${text}`;
             replaced: Boolean(row.replaced)
           });
         });
-        showToast(`Gemini AI đã trích xuất ${arr.length} dòng vật tư!`, 'success');
+        showToast(`Gemini AI (${getSelectedGeminiModel()}) đã trích xuất ${arr.length} dòng vật tư!`, 'success');
         return true;
       } catch (err) {
         console.warn('Gemini API fallback to local:', err);
-        showToast('Lỗi kết nối Gemini API, chuyển sang bộ đọc nội bộ...', 'error');
+        showToast(`Lỗi Gemini API (${err?.message || 'kết nối'}), chuyển sang bộ đọc nội bộ...`, 'error');
         return false;
       }
     }
@@ -2941,6 +3022,8 @@ ${text}`;
       document.getElementById('s-sales-tel').value = s.salesTel;
       document.getElementById('s-sales-hotline').value = s.salesHotline;
       document.getElementById('s-gemini-key').value = s.geminiKey || '';
+      const modelEl = document.getElementById('s-gemini-model');
+      if (modelEl) modelEl.value = getSelectedGeminiModel();
       document.getElementById('s-password').value = s.password || '';
       renderBrandImagePreviews();
     }
@@ -2992,6 +3075,8 @@ ${text}`;
       s.salesTel = document.getElementById('s-sales-tel').value.trim();
       s.salesHotline = document.getElementById('s-sales-hotline').value.trim();
       s.geminiKey = document.getElementById('s-gemini-key').value.trim();
+      const modelEl = document.getElementById('s-gemini-model');
+      s.geminiModel = modelEl ? modelEl.value : 'gemini-4-hydrogen';
       s.password = document.getElementById('s-password').value;
 
       if (s.password) sessionStorage.setItem('tke_unlocked', '1');
@@ -3005,9 +3090,24 @@ ${text}`;
     function updateOwnerUI() {
       document.getElementById('nav-owner-label').textContent = `${state.settings.salesName} • ${state.settings.brand}`;
       const hint = document.getElementById('ai-mode-hint');
-      hint.innerHTML = state.settings.geminiKey
-        ? '✅ Đã kết nối <b>Gemini AI</b>: Tự động phân tích cả tin nhắn Zalo và ảnh chụp phiếu kiểm tra.'
-        : 'Chế độ hiện tại: <b>Bộ đọc thông minh nội bộ</b> (khớp theo Danh mục &amp; Từ điển dạy AI). Có thể gắn Gemini API Key miễn phí trong tab Cài đặt để AI đọc cả ảnh chụp Zalo.';
+      const model = getSelectedGeminiModel();
+      const hasClient = Boolean(state.settings.geminiKey && state.settings.geminiKey.trim());
+      if (hasClient || serverGeminiConfigured) {
+        const sourceLabel = hasClient ? 'key trình duyệt' : 'Vercel';
+        hint.innerHTML = `✅ Đã kết nối <b>Gemini AI (${model})</b> qua ${sourceLabel}: Tự động phân tích cả tin nhắn Zalo và ảnh chụp phiếu kiểm tra.`;
+      } else {
+        hint.innerHTML = 'Chế độ hiện tại: <b>Bộ đọc thông minh nội bộ</b> (khớp theo Danh mục &amp; Từ điển dạy AI). Có thể gắn Gemini API Key miễn phí trong tab Cài đặt để AI đọc cả ảnh chụp Zalo.';
+      }
+      const badge = document.getElementById('s-gemini-server-badge');
+      if (badge) {
+        if (serverGeminiConfigured) {
+          badge.className = 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700';
+          badge.textContent = '✅ Đã gắn key trên Vercel';
+        } else {
+          badge.className = 'text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600';
+          badge.textContent = 'Chưa gắn key Vercel';
+        }
+      }
     }
 
     function exportBackupJson() {
@@ -3058,6 +3158,7 @@ ${text}`;
       document.getElementById('l-date').value = today;
 
       updateOwnerUI();
+      checkServerGeminiStatus();
       renderTierPills();
 
       // Default 1 sample row matching user's PDF 82427-2 so they see how it looks right away
@@ -3775,7 +3876,7 @@ ${text}`;
     }
 
     async function parsePdfWithGeminiApi(file, skipMaint) {
-      if (!state.settings.geminiKey) return null;
+      if (!hasGeminiAccess()) return null;
       const base64 = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result).split(',')[1]);
@@ -3789,21 +3890,10 @@ Ngược lại trả về đúng cấu trúc:
 {"isMaintenance":false,"project":"Tên công trình/tòa nhà","date":"YYYY-MM-DD hoặc chuỗi rỗng","items":[{"name":"Tên hàng/vật tư","info":"Hãng/Model/Xuất xứ (nếu có)","unit":"ĐVT","price":12840000}]}
 Lưu ý: price là ĐƠN GIÁ trước thuế (số nguyên VNĐ, không lấy thành tiền nếu SL > 1). Không đưa các dòng Cộng/VAT/Tổng cộng vào items.`;
 
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(state.settings.geminiKey)}`;
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: prompt },
-              { inline_data: { mime_type: 'application/pdf', data: base64 } }
-            ]
-          }]
-        })
-      });
-      if (!resp.ok) throw new Error('Gemini API HTTP ' + resp.status);
-      const data = await resp.json();
+      const data = await callGeminiGenerateContent([
+        { text: prompt },
+        { inline_data: { mime_type: 'application/pdf', data: base64 } }
+      ]);
       const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
       const m = raw.match(/\{[\s\S]*\}/);
       if (!m) throw new Error('No JSON in Gemini response');
@@ -3887,7 +3977,7 @@ Lưu ý: price là ĐƠN GIÁ trước thuế (số nguyên VNĐ, không lấy t
               scanRuntime.stats.skip++;
             } else if (result.items.length) {
               scanRuntime.stats.pdf++;
-            } else if (useAi && state.settings.geminiKey) {
+            } else if (useAi && hasGeminiAccess()) {
               // Fallback to Gemini AI for scanned PDFs or unusual layouts
               updateScanCountersUI(`🤖 Gemini AI đang đọc PDF: ${file.name}`);
               result = await parsePdfWithGeminiApi(file, skipMaint);
