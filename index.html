@@ -390,9 +390,9 @@
               <span class="text-xs text-slate-500">Hoặc bấm <kbd class="px-1.5 py-0.5 bg-white border rounded text-[11px]">Ctrl + V</kbd> để dán ảnh chụp Zalo trực tiếp</span>
             </div>
             <div id="q-attach-preview" class="hidden flex items-center gap-2">
-              <img id="q-attach-img" class="h-10 w-10 object-cover rounded border" alt="preview" />
+              <img id="q-attach-img" class="h-10 w-10 object-cover rounded border bg-slate-100" alt="preview" />
               <span id="q-attach-name" class="text-xs text-slate-600 max-w-[160px] truncate"></span>
-              <button onclick="clearAttachImage()" class="text-xs text-red-600 hover:underline">Xóa</button>
+              <button type="button" onclick="clearAttachImage()" class="text-xs text-red-600 hover:underline">Xóa</button>
             </div>
           </div>
 
@@ -1046,8 +1046,9 @@
                 <div class="flex items-center gap-2">
                   <label for="s-gemini-model" class="text-[11px] font-semibold text-slate-600 whitespace-nowrap">Model AI:</label>
                   <select id="s-gemini-model" class="input-field text-xs py-1">
-                    <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Mặc định • Free &amp; Paid)</option>
-                    <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Nhanh • Free &amp; Paid)</option>
+                    <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Mặc định • Thông minh &amp; Free)</option>
+                    <option value="gemini-3.8-flash">Gemini 3.8 Flash (Nhanh • Free &amp; Paid)</option>
+                    <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Siêu nhanh • Free &amp; Paid)</option>
                     <option value="gemini-4-neon">Gemini 4 Neon (Phân tích sâu • Paid)</option>
                     <option value="gemini-4-carbon">Gemini 4 Carbon (Thông minh nhất • Paid)</option>
                   </select>
@@ -1733,14 +1734,54 @@
     }
 
     function readImageFile(file) {
+      const previewEl = document.getElementById('q-attach-preview');
+      const imgEl = document.getElementById('q-attach-img');
+      const nameEl = document.getElementById('q-attach-name');
+      nameEl.textContent = 'Đang tối ưu ảnh...';
+      previewEl.classList.remove('hidden');
+
       const reader = new FileReader();
       reader.onload = () => {
-        const res = reader.result;
-        quoteState.attachedImageBase64 = res.split(',')[1];
-        quoteState.attachedImageMime = file.type || 'image/png';
-        document.getElementById('q-attach-img').src = res;
-        document.getElementById('q-attach-name').textContent = file.name || 'Ảnh dán từ Clipboard';
-        document.getElementById('q-attach-preview').classList.remove('hidden');
+        const rawUrl = String(reader.result || '');
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const maxDim = 1600;
+            let w = img.naturalWidth || img.width || 1;
+            let h = img.naturalHeight || img.height || 1;
+            if (w > maxDim || h > maxDim) {
+              const scale = maxDim / Math.max(w, h);
+              w = Math.round(w * scale);
+              h = Math.round(h * scale);
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            const jpegUrl = canvas.toDataURL('image/jpeg', 0.86);
+            quoteState.attachedImageBase64 = jpegUrl.split(',')[1];
+            quoteState.attachedImageMime = 'image/jpeg';
+            imgEl.src = jpegUrl;
+            nameEl.textContent = file.name || 'Ảnh dán từ Clipboard';
+          } catch (_) {
+            quoteState.attachedImageBase64 = rawUrl.split(',')[1] || '';
+            quoteState.attachedImageMime = file.type || 'image/png';
+            imgEl.src = rawUrl;
+            nameEl.textContent = file.name || 'Ảnh dán từ Clipboard';
+          }
+        };
+        img.onerror = () => {
+          clearAttachImage();
+          showToast('Không đọc được định dạng ảnh này. Hãy dùng ảnh JPG/PNG hoặc Ctrl+V ảnh chụp màn hình!', 'error');
+        };
+        img.src = rawUrl;
+      };
+      reader.onerror = () => {
+        clearAttachImage();
+        showToast('Lỗi đọc file ảnh đính kèm!', 'error');
       };
       reader.readAsDataURL(file);
     }
@@ -1784,9 +1825,11 @@
       btn.innerHTML = '⏳ Đang phân tích...';
 
       try {
-        if (hasGeminiAccess()) {
+        const geminiReady = hasGeminiAccess();
+        if (geminiReady) {
           const ok = await parseWithGeminiApi(text, onlyReplaced);
           if (ok) return;
+          if (hasImg && !text) return;
         }
         if (hasImg && !text) {
           showToast('Để đọc chữ trực tiếp từ ảnh chụp, hãy gắn Gemini API Key miễn phí trong tab Cài đặt!', 'error');
@@ -1825,18 +1868,23 @@
     async function callGeminiGenerateContent(parts) {
       const model = getSelectedGeminiModel();
       const clientKey = (state.settings.geminiKey || '').trim();
-      const body = { contents: [{ parts }] };
+      const generationConfig = {
+        temperature: 0.1,
+        responseMimeType: 'application/json'
+      };
+      const contents = [{ parts }];
 
-      // Prefer same-origin Vercel Function proxy (supports Vercel GEMINI_API_KEY and AQ.Ab8 auth keys cleanly)
+      // Prefer same-origin Vercel Function proxy (supports Vercel GEMINI_API_KEY, thinkingLevel low, and auto-fallback)
       let proxyResp = null;
       try {
         proxyResp = await fetch('/api/gemini', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contents: body.contents,
+            contents,
             model,
-            apiKey: clientKey
+            apiKey: clientKey,
+            generationConfig
           })
         });
       } catch (err) {
@@ -1856,6 +1904,11 @@
         throw new Error('Chưa cấu hình Gemini API Key trên Vercel hoặc trình duyệt.');
       }
 
+      const directConfig = { ...generationConfig };
+      if (model.startsWith('gemini-4-')) {
+        directConfig.thinkingConfig = { thinkingLevel: 'low' };
+      }
+
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
       const resp = await fetch(url, {
         method: 'POST',
@@ -1863,7 +1916,7 @@
           'Content-Type': 'application/json',
           'x-goog-api-key': clientKey
         },
-        body: JSON.stringify(body)
+        body: JSON.stringify({ contents, generationConfig: directConfig })
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -1887,7 +1940,7 @@ Quy tắc từ điển riêng: ${rulesBrief}
 Yêu cầu lọc: ${onlyReplaced ? 'CHỈ lấy các vật tư ghi chú đã thay / thay tạm / cho mượn.' : 'Lấy tất cả vật tư cần thay thế/lắp đặt.'}
 Định dạng JSON trả về: [{"elevator":"Tên thang hoặc khu vực","catalogId":"id khớp nhất trong danh mục hoặc chuỗi rỗng","name":"Tên vật tư","qty":1,"replaced":true/false}]
 Nội dung khuyến cáo:
-${text}`;
+${text || '(Đọc nội dung trực tiếp từ ảnh đính kèm)'}`;
 
       const parts = [{ text: prompt }];
       if (quoteState.attachedImageBase64) {
@@ -1923,11 +1976,17 @@ ${text}`;
             replaced: Boolean(row.replaced)
           });
         });
-        showToast(`Gemini AI (${getSelectedGeminiModel()}) đã trích xuất ${arr.length} dòng vật tư!`, 'success');
+        const usedModel = data?._meta?.modelUsed || getSelectedGeminiModel();
+        showToast(`Gemini AI (${usedModel}) đã trích xuất ${arr.length} dòng vật tư!`, 'success');
         return true;
       } catch (err) {
         console.warn('Gemini API fallback to local:', err);
-        showToast(`Lỗi Gemini API (${err?.message || 'kết nối'}), chuyển sang bộ đọc nội bộ...`, 'error');
+        const detail = err?.message || 'kết nối';
+        if (text) {
+          showToast(`Lỗi Gemini API (${detail}), chuyển sang bộ đọc nội bộ...`, 'error');
+        } else {
+          showToast(`Gemini AI đang bận hoặc lỗi (${detail}). Vui lòng bấm đọc lại!`, 'error');
+        }
         return false;
       }
     }
