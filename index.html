@@ -373,7 +373,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div class="flex items-center gap-2">
               <span class="step-badge">2</span>
-              <h2 class="font-bold text-sm text-slate-900">Khuyến cáo kỹ thuật (Zalo / Ảnh phiếu kiểm tra)</h2>
+              <h2 class="font-bold text-sm text-slate-900">Khuyến cáo kỹ thuật (Zalo / Ảnh / PDF phiếu kiểm tra)</h2>
             </div>
             <button type="button" onclick="fillSampleZalo()" class="text-xs font-medium text-purple-700 hover:underline">✨ Dán mẫu tin nhắn Zalo thử</button>
           </div>
@@ -384,14 +384,15 @@
           <div class="mt-2.5 flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-dashed border-slate-300 rounded-xl p-3">
             <div class="flex items-center gap-3 flex-wrap">
               <label class="cursor-pointer inline-flex items-center gap-1.5 bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                <span>📎 Đính kèm ảnh / Phiếu KT</span>
-                <input id="q-attach-file" type="file" accept="image/*" class="hidden" onchange="handleAttachImage(event)" />
+                <span>📎 Đính kèm ảnh / PDF phiếu KT</span>
+                <input id="q-attach-file" type="file" accept="image/*,.pdf,application/pdf" class="hidden" onchange="handleAttachImage(event)" />
               </label>
-              <span class="text-xs text-slate-500">Hoặc bấm <kbd class="px-1.5 py-0.5 bg-white border rounded text-[11px]">Ctrl + V</kbd> để dán ảnh chụp Zalo trực tiếp</span>
+              <span class="text-xs text-slate-500">Hỗ trợ ảnh chụp, file <b>PDF</b> hoặc bấm <kbd class="px-1.5 py-0.5 bg-white border rounded text-[11px]">Ctrl + V</kbd> dán ảnh trực tiếp</span>
             </div>
             <div id="q-attach-preview" class="hidden flex items-center gap-2">
               <img id="q-attach-img" class="h-10 w-10 object-cover rounded border bg-slate-100" alt="preview" />
-              <span id="q-attach-name" class="text-xs text-slate-600 max-w-[160px] truncate"></span>
+              <span id="q-attach-pdf-badge" class="hidden h-10 px-2.5 inline-flex items-center justify-center rounded border border-red-200 bg-red-50 text-red-700 text-xs font-bold">📄 PDF</span>
+              <span id="q-attach-name" class="text-xs text-slate-600 max-w-[180px] truncate"></span>
               <button type="button" onclick="clearAttachImage()" class="text-xs text-red-600 hover:underline">Xóa</button>
             </div>
           </div>
@@ -1292,8 +1293,10 @@
       vat: 8,
       tierIndex: 0,
       rows: [],
+      attachedParts: [],
       attachedImageBase64: '',
-      attachedImageMime: ''
+      attachedImageMime: '',
+      attachedPdfText: ''
     };
 
     let maintState = {
@@ -1727,18 +1730,107 @@
       showToast('Đã điền mẫu tin nhắn Zalo! Bấm "AI đọc khuyến cáo" để thử.', 'success');
     }
 
+    async function pdfFileToGeminiParts(file, maxPages = 6) {
+      // Under 3 MB: send raw PDF directly to Gemini (native PDF + OCR support)
+      if (file.size <= 3 * 1024 * 1024) {
+        const base64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',')[1]);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+        return [{ inline_data: { mime_type: 'application/pdf', data: base64 } }];
+      }
+
+      // Over 3 MB: render pages via PDF.js into compressed JPEGs to stay well under Vercel's 4.5 MB limit
+      if (!window.pdfjsLib) {
+        throw new Error('File PDF quá lớn (>3MB) và PDF.js chưa sẵn sàng.');
+      }
+      if (pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      }
+      const buf = await file.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({ data: buf, disableWorker: window.location.protocol === 'file:' }).promise;
+      const limit = Math.min(pdf.numPages, maxPages);
+      const parts = [];
+      for (let p = 1; p <= limit; p++) {
+        const page = await pdf.getPage(p);
+        const vp0 = page.getViewport({ scale: 1 });
+        const scale = Math.min(2, 1400 / Math.max(vp0.width, vp0.height, 1));
+        const vp = page.getViewport({ scale });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(vp.width);
+        canvas.height = Math.round(vp.height);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        const jpegUrl = canvas.toDataURL('image/jpeg', 0.8);
+        parts.push({ inline_data: { mime_type: 'image/jpeg', data: jpegUrl.split(',')[1] } });
+      }
+      return parts;
+    }
+
+    async function extractPdfPlainText(file) {
+      if (!window.pdfjsLib) return '';
+      try {
+        if (pdfjsLib.GlobalWorkerOptions && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+          pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+        }
+        const buf = await file.arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({ data: buf, disableWorker: window.location.protocol === 'file:' }).promise;
+        let out = '';
+        for (let p = 1; p <= Math.min(pdf.numPages, 10); p++) {
+          const page = await pdf.getPage(p);
+          const tc = await page.getTextContent();
+          out += tc.items.map(it => it.str || '').join(' ') + '\n';
+        }
+        return out.trim();
+      } catch (_) {
+        return '';
+      }
+    }
+
     function handleAttachImage(e) {
       const file = e.target.files?.[0];
       if (!file) return;
       readImageFile(file);
     }
 
-    function readImageFile(file) {
+    async function readImageFile(file) {
       const previewEl = document.getElementById('q-attach-preview');
       const imgEl = document.getElementById('q-attach-img');
+      const pdfBadge = document.getElementById('q-attach-pdf-badge');
       const nameEl = document.getElementById('q-attach-name');
-      nameEl.textContent = 'Đang tối ưu ảnh...';
+      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+
+      nameEl.textContent = isPdf ? 'Đang xử lý PDF...' : 'Đang tối ưu ảnh...';
       previewEl.classList.remove('hidden');
+
+      if (isPdf) {
+        imgEl.classList.add('hidden');
+        imgEl.removeAttribute('src');
+        if (pdfBadge) pdfBadge.classList.remove('hidden');
+        try {
+          const [parts, plainText] = await Promise.all([
+            pdfFileToGeminiParts(file, 6),
+            extractPdfPlainText(file)
+          ]);
+          quoteState.attachedParts = parts;
+          quoteState.attachedImageBase64 = parts[0]?.inline_data?.data || '';
+          quoteState.attachedImageMime = parts[0]?.inline_data?.mime_type || 'application/pdf';
+          quoteState.attachedPdfText = plainText;
+          const kb = Math.max(1, Math.round(file.size / 1024));
+          nameEl.textContent = `${file.name || 'file.pdf'} (${kb} KB)`;
+        } catch (err) {
+          clearAttachImage();
+          showToast('Lỗi đọc file PDF: ' + (err?.message || 'không xác định'), 'error');
+        }
+        return;
+      }
+
+      if (pdfBadge) pdfBadge.classList.add('hidden');
+      imgEl.classList.remove('hidden');
 
       const reader = new FileReader();
       reader.onload = () => {
@@ -1762,34 +1854,47 @@
             ctx.fillRect(0, 0, w, h);
             ctx.drawImage(img, 0, 0, w, h);
             const jpegUrl = canvas.toDataURL('image/jpeg', 0.86);
-            quoteState.attachedImageBase64 = jpegUrl.split(',')[1];
+            const b64 = jpegUrl.split(',')[1];
+            quoteState.attachedParts = [{ inline_data: { mime_type: 'image/jpeg', data: b64 } }];
+            quoteState.attachedImageBase64 = b64;
             quoteState.attachedImageMime = 'image/jpeg';
+            quoteState.attachedPdfText = '';
             imgEl.src = jpegUrl;
             nameEl.textContent = file.name || 'Ảnh dán từ Clipboard';
           } catch (_) {
-            quoteState.attachedImageBase64 = rawUrl.split(',')[1] || '';
-            quoteState.attachedImageMime = file.type || 'image/png';
+            const b64 = rawUrl.split(',')[1] || '';
+            const mime = file.type || 'image/png';
+            quoteState.attachedParts = b64 ? [{ inline_data: { mime_type: mime, data: b64 } }] : [];
+            quoteState.attachedImageBase64 = b64;
+            quoteState.attachedImageMime = mime;
+            quoteState.attachedPdfText = '';
             imgEl.src = rawUrl;
             nameEl.textContent = file.name || 'Ảnh dán từ Clipboard';
           }
         };
         img.onerror = () => {
           clearAttachImage();
-          showToast('Không đọc được định dạng ảnh này. Hãy dùng ảnh JPG/PNG hoặc Ctrl+V ảnh chụp màn hình!', 'error');
+          showToast('Không đọc được định dạng ảnh này. Hãy dùng ảnh JPG/PNG, PDF hoặc Ctrl+V ảnh chụp màn hình!', 'error');
         };
         img.src = rawUrl;
       };
       reader.onerror = () => {
         clearAttachImage();
-        showToast('Lỗi đọc file ảnh đính kèm!', 'error');
+        showToast('Lỗi đọc file đính kèm!', 'error');
       };
       reader.readAsDataURL(file);
     }
 
     function clearAttachImage() {
+      quoteState.attachedParts = [];
       quoteState.attachedImageBase64 = '';
       quoteState.attachedImageMime = '';
+      quoteState.attachedPdfText = '';
       document.getElementById('q-attach-file').value = '';
+      document.getElementById('q-attach-img').removeAttribute('src');
+      document.getElementById('q-attach-img').classList.remove('hidden');
+      const pdfBadge = document.getElementById('q-attach-pdf-badge');
+      if (pdfBadge) pdfBadge.classList.add('hidden');
       document.getElementById('q-attach-preview').classList.add('hidden');
     }
 
@@ -1812,10 +1917,11 @@
     async function runAiParse() {
       const text = document.getElementById('q-zalo-text').value.trim();
       const onlyReplaced = document.getElementById('q-only-replaced').checked;
-      const hasImg = Boolean(quoteState.attachedImageBase64);
+      const hasAttachment = Boolean((quoteState.attachedParts && quoteState.attachedParts.length) || quoteState.attachedImageBase64);
+      const effectiveText = text || (quoteState.attachedPdfText || '').trim();
 
-      if (!text && !hasImg) {
-        showToast('Hãy dán tin nhắn Zalo hoặc ảnh khuyến cáo trước khi bấm đọc!', 'error');
+      if (!text && !hasAttachment) {
+        showToast('Hãy dán tin nhắn Zalo hoặc đính kèm ảnh / PDF khuyến cáo trước khi bấm đọc!', 'error');
         return;
       }
 
@@ -1829,13 +1935,13 @@
         if (geminiReady) {
           const ok = await parseWithGeminiApi(text, onlyReplaced);
           if (ok) return;
-          if (hasImg && !text) return;
+          if (!effectiveText) return;
         }
-        if (hasImg && !text) {
-          showToast('Để đọc chữ trực tiếp từ ảnh chụp, hãy gắn Gemini API Key miễn phí trong tab Cài đặt!', 'error');
+        if (hasAttachment && !effectiveText) {
+          showToast('Để đọc chữ trực tiếp từ ảnh chụp hoặc file PDF, hãy gắn Gemini API Key miễn phí trong tab Cài đặt!', 'error');
           return;
         }
-        parseLocally(text, onlyReplaced);
+        parseLocally(effectiveText, onlyReplaced);
       } finally {
         btn.disabled = false;
         btn.innerHTML = oldText;
@@ -1940,10 +2046,12 @@ Quy tắc từ điển riêng: ${rulesBrief}
 Yêu cầu lọc: ${onlyReplaced ? 'CHỈ lấy các vật tư ghi chú đã thay / thay tạm / cho mượn.' : 'Lấy tất cả vật tư cần thay thế/lắp đặt.'}
 Định dạng JSON trả về: [{"elevator":"Tên thang hoặc khu vực","catalogId":"id khớp nhất trong danh mục hoặc chuỗi rỗng","name":"Tên vật tư","qty":1,"replaced":true/false}]
 Nội dung khuyến cáo:
-${text || '(Đọc nội dung trực tiếp từ ảnh đính kèm)'}`;
+${text || '(Đọc nội dung trực tiếp từ ảnh hoặc file PDF đính kèm)'}`;
 
       const parts = [{ text: prompt }];
-      if (quoteState.attachedImageBase64) {
+      if (quoteState.attachedParts && quoteState.attachedParts.length) {
+        parts.push(...quoteState.attachedParts);
+      } else if (quoteState.attachedImageBase64) {
         parts.push({
           inline_data: { mime_type: quoteState.attachedImageMime, data: quoteState.attachedImageBase64 }
         });
@@ -3936,12 +4044,7 @@ ${text || '(Đọc nội dung trực tiếp từ ảnh đính kèm)'}`;
 
     async function parsePdfWithGeminiApi(file, skipMaint) {
       if (!hasGeminiAccess()) return null;
-      const base64 = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(',')[1]);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
+      const pdfParts = await pdfFileToGeminiParts(file, 6);
 
       const prompt = `Trích xuất bảng báo giá vật tư thang máy từ file PDF đính kèm sang JSON thuần túy (KHÔNG giải thích).
 Nếu đây là BÁO GIÁ BẢO TRÌ định kỳ (không phải báo giá vật tư/linh kiện), trả về: {"isMaintenance":true,"items":[]}
@@ -3951,7 +4054,7 @@ Lưu ý: price là ĐƠN GIÁ trước thuế (số nguyên VNĐ, không lấy t
 
       const data = await callGeminiGenerateContent([
         { text: prompt },
-        { inline_data: { mime_type: 'application/pdf', data: base64 } }
+        ...pdfParts
       ]);
       const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
       const m = raw.match(/\{[\s\S]*\}/);
