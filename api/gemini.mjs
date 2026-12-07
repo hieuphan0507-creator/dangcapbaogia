@@ -17,7 +17,7 @@ const FALLBACK_CHAINS = {
 };
 
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
-const REQUEST_TIMEOUT_MS = 25000;
+const REQUEST_TIMEOUT_MS = 18000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
